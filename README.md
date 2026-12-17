@@ -71,6 +71,10 @@ In Figma Desktop, import `packages/plugin/manifest.json` through
 **Plugins -> Development -> Import plugin from manifest...**, then run the
 development plugin in the open document.
 
+Click **Hide** to keep the plugin running without its window, and run the plugin
+again to show it. Closing the window stops the plugin. If the bridge restarts,
+the plugin reconnects by itself.
+
 ## MCP tools
 
 The server exposes 35 tools for document, node, design-system, asset, scan,
