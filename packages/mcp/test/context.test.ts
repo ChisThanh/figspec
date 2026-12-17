@@ -81,7 +81,7 @@ describe("AI design context response budget", () => {
       const response = await getDesignContext(client, target.id, {
         docId: "latest",
         targetType: "node",
-        detail: "compact",
+        detail: "detailed",
         depth: 1,
         limit: 50,
       });

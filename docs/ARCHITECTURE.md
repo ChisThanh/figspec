@@ -55,6 +55,11 @@ In zero-token mode:
 - `get_design_context`, `get_page_context`, `get_component_context`, and
   `get_design_system_context` provide compact, paginated AI-oriented views. `depth` is capped at
   20 and context responses include `truncated`, `nextCursor`, and `omittedCount`.
+- `detail: "compact"` (the default, built in `packages/mcp/src/compact.ts`) omits default values,
+  invisible paints and hidden layers, names variables and styles instead of repeating their
+  definitions, and collapses vector-only icons. The response explains this in `format`. When a
+  compact node response exceeds 64 KB, the deepest levels are dropped and `returnedDepth` is set.
+  `detail: "detailed"` returns every raw field.
 - Resource templates expose design, page, and component context by URI. The
   `implement-ui-from-design` prompt directs agents to use structured references and report
   missing or unsupported fields.

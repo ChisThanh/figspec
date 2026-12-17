@@ -7,6 +7,7 @@ import type {
   ExtractedStyle,
   ExtractedVariable,
 } from "@figspec/core";
+import { COMPACT_FORMAT, compactTree, type CompactRefs, type CompactSource } from "./compact.js";
 
 export type ContextDetail = "compact" | "detailed";
 
@@ -79,6 +80,7 @@ function enforceBudget(response: Record<string, unknown>): Record<string, unknow
   const fallback: Record<string, unknown> = {
     docId: response.docId,
     targetType: response.targetType,
+    ...(response.format ? { format: response.format } : {}),
     truncated: true,
     nextCursor: response.nextCursor ?? null,
     omittedCount: Math.max(1, Number(response.omittedCount) || 0),
@@ -200,6 +202,42 @@ function valueOrMissing(value: unknown, unsupported = false): "available" | "mis
   return value === undefined || value === null ? "missing" : "available";
 }
 
+const extractedNodes = new WeakMap<NodeContext, ExtractedNode>();
+
+function presentNodes(
+  nodes: NodeContext[],
+  detail: ContextDetail,
+  refs: CompactRefs,
+  depth?: number,
+): Array<NodeContext | Record<string, unknown>> {
+  if (detail === "detailed") return nodes;
+  const toSource = (context: NodeContext): CompactSource => ({
+    node: extractedNodes.get(context)!,
+    children: context.children?.map(toSource),
+    assetPaths: context.assets.localPaths as string[] | undefined,
+  });
+  return nodes.map((context) => compactTree(toSource(context), refs, undefined, depth));
+}
+
+/** Drops the deepest levels first, so a large compact tree keeps its upper structure. */
+function fitDepth(
+  build: (depth: number) => Record<string, unknown>,
+  detail: ContextDetail,
+  depth: number,
+): Record<string, unknown> {
+  let response = build(depth);
+  if (detail === "detailed") return response;
+  for (let current = depth - 1; current >= 1; current--) {
+    if (JSON.stringify(response).length <= RESPONSE_BUDGET_BYTES) break;
+    response = { ...build(current), returnedDepth: current };
+  }
+  return response;
+}
+
+function formatNote(detail: ContextDetail): { format?: string } {
+  return detail === "compact" ? { format: COMPACT_FORMAT } : {};
+}
+
 function compactNode(node: ExtractedNode, detail: ContextDetail): NodeContext {
   const text = node.text;
   const layout = node.layout;
@@ -271,7 +309,7 @@ function compactNode(node: ExtractedNode, detail: ContextDetail): NodeContext {
     exportSettings: node.exportSettings,
   };
 
-  return {
+  const context: NodeContext = {
     id: node.id,
     name: node.name,
     type: node.type,
@@ -331,6 +369,8 @@ function compactNode(node: ExtractedNode, detail: ContextDetail): NodeContext {
     },
     limitations: node.limitations ?? [],
   };
+  extractedNodes.set(context, node);
+  return context;
 }
 
 async function resolveReferences(
@@ -564,12 +604,13 @@ export async function getDesignContext(
   resolveNodeTree([target], refs);
   await addAssetPaths(client, docId, target.pageId, [target]);
 
-  return enforceBudget({
+  return enforceBudget(fitDepth((maxDepth) => ({
     docId,
     targetType: "node",
-    target,
+    ...formatNote(detail),
+    target: presentNodes([target], detail, refs, maxDepth)[0],
     ...hierarchy.pagination,
-  });
+  }), detail, depth));
 }
 
 export async function getPageContext(
@@ -623,7 +664,8 @@ export async function getPageContext(
     docId,
     targetType: "page",
     page,
-    topLevelFrames: hierarchy.children,
+    ...formatNote(detail),
+    topLevelFrames: presentNodes(hierarchy.children, detail, refs),
     components: pageComponents,
     componentSets: pageComponentSets,
     designTokens: {
@@ -658,10 +700,11 @@ export async function getComponentContext(
   const cursor = Math.max(0, options.cursor ?? 0);
   const limit = Math.min(100, Math.max(1, options.limit ?? 50));
   const depth = Math.min(20, Math.max(1, options.depth ?? 20));
-  const [details, instances, usage] = await Promise.all([
+  const [details, instances, usage, refs] = await Promise.all([
     client.getComponentDetails(docId, componentId),
     client.getComponentInstances(docId, componentId, { limit, offset: cursor }),
     client.analyzeComponentUsage(docId),
+    resolveReferences(client, docId),
   ]);
   if (!details.component && !details.componentSet) {
     throw new Error(`Component '${componentId}' not found`);
@@ -708,7 +751,12 @@ export async function getComponentContext(
     properties: details.component?.componentPropertyDefinitions ??
       details.componentSet?.componentPropertyDefinitions ??
       {},
-    instances: instancePage.map((instance) => compactNode(instance, detail)),
+    ...formatNote(detail),
+    instances: presentNodes(
+      instancePage.map((instance) => compactNode(instance, detail)),
+      detail,
+      refs,
+    ),
     overrides: instancePage.flatMap((instance) => instance.overrides ?? []),
     usageCount: usageEntry?.instanceCount ?? details.instanceCount,
     dependencies: [...dependencies],
