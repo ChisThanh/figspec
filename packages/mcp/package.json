@@ -1,0 +1,31 @@
+{
+  "name": "@figspec/mcp",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Official-SDK MCP server for local Figma design context.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "figspec-mcp": "dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@figspec/core": "*",
+    "@figspec/bridge": "*",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.25.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

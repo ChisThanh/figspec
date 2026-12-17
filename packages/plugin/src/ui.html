@@ -1,0 +1,118 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        margin: 12px;
+        color: #111827;
+        background: #fafafa;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 8px;
+      }
+      h1 { font-size: 14px; margin: 0; font-weight: 600; }
+      .badge {
+        font-size: 10px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-weight: 600;
+      }
+      .badge.ok { background: #dcfce7; color: #166534; }
+      .badge.off { background: #fee2e2; color: #991b1b; }
+      .card {
+        background: #fff;
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 10px;
+        margin-bottom: 10px;
+      }
+      .doc-title { font-weight: 600; margin-bottom: 4px; color: #1f2937; }
+      #status { font-size: 11px; color: #4b5563; min-height: 28px; line-height: 1.4; }
+      progress { width: 100%; height: 8px; margin-top: 6px; }
+      .row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+      label { font-size: 11px; color: #4b5563; }
+      input, select {
+        font-size: 11px;
+        padding: 4px 6px;
+        border: 1px solid #d1d5db;
+        border-radius: 5px;
+        background: #fff;
+      }
+      button {
+        font-size: 11px;
+        padding: 6px 10px;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        background: #fff;
+        cursor: pointer;
+        font-weight: 500;
+      }
+      button.primary {
+        background: #111827;
+        color: #fff;
+        border-color: #111827;
+      }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      button:hover:not(:disabled) { filter: brightness(0.95); }
+      pre#log {
+        margin: 0;
+        padding: 8px;
+        background: #111827;
+        color: #e5e7eb;
+        border-radius: 6px;
+        font: 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+        height: 145px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>figspec next</h1>
+      <span id="connBadge" class="badge off">Disconnected</span>
+    </div>
+
+    <div class="card">
+      <div id="docTitle" class="doc-title">Loading document…</div>
+      <div id="status">Initializing…</div>
+      <progress id="progressBar" max="100" value="0"></progress>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label>Port:</label>
+        <input id="portInput" type="number" value="47821" style="width: 72px" />
+        <button id="btnConnect">Reconnect</button>
+        <label>Batch:</label>
+        <input id="batchInput" type="number" value="100" style="width: 60px" />
+      </div>
+      <div class="row">
+        <label>Mode:</label>
+        <select id="modeSelect">
+          <option value="full">Full Document Scan</option>
+          <option value="incremental">Incremental (Current Page)</option>
+          <option value="selection">Selection Only</option>
+        </select>
+        <button id="btnScan" class="primary">Start Scan</button>
+      </div>
+      <div class="row">
+        <button id="btnPause">Pause</button>
+        <button id="btnResume">Resume</button>
+        <button id="btnCancel">Cancel</button>
+      </div>
+    </div>
+
+    <pre id="log"></pre>
+
+    <script>
+      /*__UI_JS__*/
+    </script>
+  </body>
+</html>

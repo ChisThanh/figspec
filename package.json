@@ -1,0 +1,22 @@
+{
+  "name": "figspec-monorepo",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @figspec/core && npm run build -w @figspec/storage && npm run build -w @figspec/bridge && npm run build -w @figspec/mcp && npm run build -w figspec",
+    "build:plugin": "npm run build -w @figspec/plugin",
+    "build:all": "npm run build && npm run build:plugin",
+    "test": "vitest run",
+    "typecheck": "npm run build && npm run typecheck -w @figspec/plugin"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "~5.6.3",
+    "vitest": "^2.1.8"
+  }
+}

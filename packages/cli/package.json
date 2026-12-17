@@ -1,0 +1,31 @@
+{
+  "name": "figspec",
+  "version": "0.2.0",
+  "description": "MCP-only launcher for the figspec Figma design-context server.",
+  "keywords": [
+    "figma",
+    "mcp",
+    "design-to-code",
+    "design-tokens",
+    "coding-agent",
+    "cli"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "figspec": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "dependencies": {
+    "@figspec/mcp": "*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli.ts"
+  }
+}

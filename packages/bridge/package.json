@@ -1,0 +1,30 @@
+{
+  "name": "@figspec/bridge",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Localhost HTTP + WebSocket bridge server connecting Figma Desktop Plugin, Storage, CLI, and MCP Server.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@figspec/core": "*",
+    "@figspec/storage": "*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.14"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

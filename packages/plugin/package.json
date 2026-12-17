@@ -1,0 +1,19 @@
+{
+  "name": "@figspec/plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Figma plugin backend for the MCP-only figspec stack.",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@figspec/core": "*"
+  },
+  "devDependencies": {
+    "@figma/plugin-typings": "^1.0.0",
+    "esbuild": "^0.24.0"
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "figspec": {
+      "command": "node",
+      "args": ["/ABS/PATH/TO/figspec/packages/cli/dist/cli.js", "mcp"],
+      "env": {
+        "FIGSPEC_BRIDGE_PORT": "47821",
+        "FIGSPEC_DATA_DIR": "/ABS/PATH/TO/.figspec/data"
+      }
+    }
+  }
+}

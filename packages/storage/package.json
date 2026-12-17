@@ -1,0 +1,29 @@
+{
+  "name": "@figspec/storage",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Persistent SQLite, JSON snapshot, and asset filesystem storage for figspec.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@figspec/core": "*",
+    "better-sqlite3": "^11.8.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

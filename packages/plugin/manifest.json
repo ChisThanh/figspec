@@ -1,0 +1,16 @@
+{
+  "name": "figspec",
+  "id": "figspec-dev",
+  "api": "1.0.0",
+  "main": "dist/code.js",
+  "ui": "dist/ui.html",
+  "editorType": ["figma", "dev"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {
+    "allowedDomains": ["none"],
+    "devAllowedDomains": [
+      "http://localhost:47821",
+      "ws://localhost:47821"
+    ]
+  }
+}
