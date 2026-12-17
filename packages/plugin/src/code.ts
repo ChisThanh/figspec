@@ -340,6 +340,12 @@ figma.ui.onmessage = async (msg: Record<string, unknown>) => {
     return;
   }
 
+  if (kind === "ui_hide") {
+    figma.ui.hide();
+    figma.notify("figspec is running in the background. Run the plugin again to show it.");
+    return;
+  }
+
   if (kind === "ui_pause_scan") {
     crawler.pause();
     return;

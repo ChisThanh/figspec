@@ -714,7 +714,7 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
           .enum(["auto", "page", "component", "node"])
           .optional()
           .describe("Target type; auto resolves from the ID."),
-        detail: z.enum(["compact", "detailed"]).optional().describe("Default compact."),
+        detail: z.enum(["compact", "detailed"]).optional().describe("Default compact: no default values, hidden layers or icon internals. detailed returns every raw field."),
         depth: z.number().int().min(1).max(20).optional().describe("Hierarchy depth (default 3)."),
         cursor: z.number().int().min(0).optional().describe("Child offset for pagination."),
         limit: z.number().int().min(1).max(100).optional().describe("Children per page (default 50)."),

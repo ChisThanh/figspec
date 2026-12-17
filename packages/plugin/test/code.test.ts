@@ -32,7 +32,9 @@ describe("figspec plugin sandbox", () => {
         selection: [],
       },
       showUI: () => undefined,
+      notify: vi.fn(),
       ui: {
+        hide: vi.fn(),
         postMessage: (msg: Record<string, unknown>) => messages.push(msg),
         onmessage: undefined as ((msg: Record<string, unknown>) => void) | undefined,
       },
@@ -80,5 +82,8 @@ describe("figspec plugin sandbox", () => {
       response?: { data?: { width?: number; height?: number } };
     };
     expect(response.response?.data).toMatchObject({ width: 2751, height: 2164 });
+
+    await figma.ui.onmessage?.({ type: "ui_hide" });
+    expect(figma.ui.hide).toHaveBeenCalledOnce();
   });
 });
