@@ -20,7 +20,9 @@ import type {
   TreeNodeSummary,
 } from "@figspec/core";
 import type { SnapshotResult } from "@figspec/storage";
+import type { NodeTextsResult, PreviewProgress } from "./server.js";
 import { DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT } from "./server.js";
+import { resolveBridgeToken } from "./token.js";
 
 export interface BridgeClientOptions {
   baseUrl?: string;
@@ -28,10 +30,26 @@ export interface BridgeClientOptions {
   timeoutMs?: number;
 }
 
+/** The bridge could not be reached, or dropped the connection mid-request. */
+export class BridgeConnectionError extends Error {
+  constructor(
+    readonly baseUrl: string,
+    readonly reason: string,
+  ) {
+    super(
+      `Cannot connect to Local Bridge at ${baseUrl} (${reason}). ` +
+        "The bridge runs inside the figspec MCP server: restart figspec in your AI client, " +
+        "or run `figspec mcp` without --no-auto-bridge.",
+    );
+    this.name = "BridgeConnectionError";
+  }
+}
+
 export class BridgeClient {
   readonly baseUrl: string;
-  private readonly authToken?: string;
+  readonly authToken: string;
   private readonly timeoutMs: number;
+  private recover: (() => Promise<void>) | null = null;
 
   constructor(options: BridgeClientOptions = {}) {
     const envPort = process.env.FIGSPEC_BRIDGE_PORT || String(DEFAULT_BRIDGE_PORT);
@@ -40,17 +58,44 @@ export class BridgeClient {
       process.env.FIGSPEC_BRIDGE_URL ??
       `http://${DEFAULT_BRIDGE_HOST}:${envPort}`
     ).replace(/\/+$/, "");
-    this.authToken = options.authToken ?? process.env.FIGSPEC_BRIDGE_TOKEN;
+    this.authToken = resolveBridgeToken(options.authToken);
     this.timeoutMs = options.timeoutMs ?? 30_000;
   }
 
+  /** Called when the bridge is unreachable; must resolve once a bridge answers again. */
+  setRecovery(recover: () => Promise<void>): void {
+    this.recover = recover;
+  }
+
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    try {
+      return await this.send<T>(method, path, body);
+    } catch (err) {
+      if (!(err instanceof BridgeConnectionError) || !this.recover) throw err;
+      try {
+        await this.recover();
+      } catch (recoverErr) {
+        const detail = recoverErr instanceof Error ? recoverErr.message : String(recoverErr);
+        throw new Error(`${err.message} Automatic restart failed: ${detail}`);
+      }
+      // A refused connection never reached the bridge. Anything else may have been processed.
+      if (method === "GET" || err.reason === "ECONNREFUSED") {
+        return this.send<T>(method, path, body);
+      }
+      throw new Error(
+        `Local Bridge connection dropped during ${method} ${path} (${err.reason}). ` +
+          "The bridge is running again; check whether the action took effect before retrying.",
+      );
+    }
+  }
+
+  private async send<T>(method: string, path: string, body?: unknown): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const headers: Record<string, string> = {};
       if (body !== undefined) headers["Content-Type"] = "application/json";
-      if (this.authToken) headers["Authorization"] = `Bearer ${this.authToken}`;
+      headers["Authorization"] = `Bearer ${this.authToken}`;
 
       const res = await fetch(`${this.baseUrl}${path}`, {
         method,
@@ -73,14 +118,17 @@ export class BridgeClient {
       if (err instanceof TypeError) {
         const cause = err.cause as { code?: string; message?: string } | undefined;
         const reason = cause?.code ?? cause?.message ?? err.message;
-        throw new Error(
-          `Cannot connect to Local Bridge at ${this.baseUrl} (${reason}). Start the bridge first with: figspec connect`,
-        );
+        throw new BridgeConnectionError(this.baseUrl, reason);
       }
       throw err;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Cheap liveness check. Rejects with BridgeConnectionError only when nothing answers. */
+  async ping(): Promise<void> {
+    await this.send("GET", "/ping");
   }
 
   health(): Promise<{
@@ -108,7 +156,9 @@ export class BridgeClient {
     return this.request("GET", `/documents/${encodeURIComponent(docId)}`);
   }
 
-  getAllPages(docId = "latest"): Promise<{ docId: string; pages: ExtractedPage[] }> {
+  getAllPages(
+    docId = "latest",
+  ): Promise<{ docId: string; crawledAt?: string | null; pages: ExtractedPage[] }> {
     return this.request("GET", `/documents/${encodeURIComponent(docId)}/pages`);
   }
 
@@ -179,6 +229,21 @@ export class BridgeClient {
     return this.request(
       "GET",
       `/documents/${encodeURIComponent(docId)}/nodes/${encodeURIComponent(nodeId)}/children?${q.toString()}`,
+    );
+  }
+
+  getNodeTexts(
+    docId = "latest",
+    nodeId: string,
+    opts: { includeHidden?: boolean; limit?: number; offset?: number } = {},
+  ): Promise<NodeTextsResult> {
+    const q = new URLSearchParams();
+    if (opts.includeHidden) q.set("includeHidden", "true");
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.offset !== undefined) q.set("offset", String(opts.offset));
+    return this.request(
+      "GET",
+      `/documents/${encodeURIComponent(docId)}/nodes/${encodeURIComponent(nodeId)}/texts?${q.toString()}`,
     );
   }
 
@@ -317,6 +382,7 @@ export class BridgeClient {
     batchSize?: number;
     pageIds?: string[];
     pageNames?: string[];
+    previewLimit?: number;
     waitForPluginAck?: boolean;
   }): Promise<{ job: CrawlJob }> {
     return this.request("POST", "/jobs/scan", input);
@@ -328,7 +394,7 @@ export class BridgeClient {
     return this.request("GET", `/jobs?${q.toString()}`);
   }
 
-  getScanProgress(jobId: string): Promise<{ job: CrawlJob }> {
+  getScanProgress(jobId: string): Promise<{ job: CrawlJob; previews?: PreviewProgress }> {
     return this.request("GET", `/jobs/${encodeURIComponent(jobId)}`);
   }
 
@@ -376,7 +442,9 @@ export class BridgeClient {
 
   subscribeEvents(onEvent: (event: string, data: unknown) => void): () => void {
     const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws";
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(wsUrl, {
+      headers: { Authorization: `Bearer ${this.authToken}` },
+    });
     ws.on("open", () => {
       ws.send(JSON.stringify({ kind: "subscribe" }));
     });

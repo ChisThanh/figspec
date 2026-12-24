@@ -211,6 +211,8 @@ export interface ExtractedPage {
   nodeCount: number;
   frameCount: number;
   contentHash: string;
+  /** When this page was last fully scanned. Missing for pages stored before this was tracked. */
+  scannedAt?: string;
 }
 
 export interface ExtractedDocument {
@@ -303,6 +305,8 @@ export interface ExtractedAsset {
   width?: number;
   height?: number;
   imageHash?: string;
+  /** PNG export scale. Missing for assets stored before this was tracked. */
+  scale?: number;
   createdAt: string;
 }
 

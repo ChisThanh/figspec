@@ -24,6 +24,43 @@ interface Pagination {
   omittedCount: number;
 }
 
+/** Figma does not tell the plugin when a file changed, so age is the only staleness signal. */
+const STALE_AFTER_DAYS = 3;
+
+export interface ScanInfo {
+  /** When the returned data was read from Figma; null when unknown. */
+  scannedAt: string | null;
+  ageDays: number | null;
+  notice?: string;
+}
+
+function describeScan(scannedAt: string | null | undefined): ScanInfo {
+  if (!scannedAt) return { scannedAt: null, ageDays: null };
+  const ageDays = Math.floor((Date.now() - Date.parse(scannedAt)) / 86_400_000);
+  return {
+    scannedAt,
+    ageDays,
+    ...(ageDays >= STALE_AFTER_DAYS
+      ? {
+          notice:
+            `This design data was scanned ${ageDays} days ago and may be outdated. ` +
+            "Ask the user whether the design changed, or rescan with start_full_document_scan.",
+        }
+      : {}),
+  };
+}
+
+type PagesResult = Awaited<ReturnType<BridgeClient["getAllPages"]>>;
+
+function scanInfoFor(result: PagesResult, pageId?: string): ScanInfo {
+  const page = result.pages.find((entry) => entry.id === pageId);
+  return describeScan(page?.scannedAt ?? result.crawledAt);
+}
+
+export async function getScanInfo(client: BridgeClient, docId: string): Promise<ScanInfo> {
+  return scanInfoFor(await client.getAllPages(docId));
+}
+
 const RESPONSE_BUDGET_BYTES = 64 * 1024;
 
 function compactTokens(value: unknown): unknown {
@@ -79,6 +116,7 @@ function enforceBudget(response: Record<string, unknown>): Record<string, unknow
   const fallback: Record<string, unknown> = {
     docId: response.docId,
     targetType: response.targetType,
+    scan: response.scan,
     truncated: true,
     nextCursor: response.nextCursor ?? null,
     omittedCount: Math.max(1, Number(response.omittedCount) || 0),
@@ -157,6 +195,7 @@ function enforceBudget(response: Record<string, unknown>): Record<string, unknow
   return {
     docId: response.docId,
     targetType: response.targetType,
+    scan: response.scan,
     truncated: true,
     nextCursor: response.nextCursor ?? null,
     omittedCount: Math.max(1, Number(response.omittedCount) || 0),
@@ -567,6 +606,7 @@ export async function getDesignContext(
   return enforceBudget({
     docId,
     targetType: "node",
+    scan: scanInfoFor(pages, target.pageId),
     target,
     ...hierarchy.pagination,
   });
@@ -622,6 +662,7 @@ export async function getPageContext(
   return enforceBudget({
     docId,
     targetType: "page",
+    scan: scanInfoFor(pages, pageId),
     page,
     topLevelFrames: hierarchy.children,
     components: pageComponents,
@@ -658,7 +699,8 @@ export async function getComponentContext(
   const cursor = Math.max(0, options.cursor ?? 0);
   const limit = Math.min(100, Math.max(1, options.limit ?? 50));
   const depth = Math.min(20, Math.max(1, options.depth ?? 20));
-  const [details, instances, usage] = await Promise.all([
+  const [pages, details, instances, usage] = await Promise.all([
+    client.getAllPages(docId),
     client.getComponentDetails(docId, componentId),
     client.getComponentInstances(docId, componentId, { limit, offset: cursor }),
     client.analyzeComponentUsage(docId),
@@ -703,6 +745,7 @@ export async function getComponentContext(
   return enforceBudget({
     docId,
     targetType: "component",
+    scan: scanInfoFor(pages, definition.pageId),
     definition,
     variants,
     properties: details.component?.componentPropertyDefinitions ??
@@ -723,7 +766,8 @@ export async function getDesignSystemContext(
   const docId = options.docId ?? "latest";
   const cursor = Math.max(0, options.cursor ?? 0);
   const limit = Math.min(100, Math.max(1, options.limit ?? 50));
-  const [components, variables, styles, tokens, usage, duplicates] = await Promise.all([
+  const [scan, components, variables, styles, tokens, usage, duplicates] = await Promise.all([
+    getScanInfo(client, docId),
     client.getAllComponents(docId),
     client.getAllVariables(docId),
     client.getAllStyles(docId),
@@ -745,6 +789,7 @@ export async function getDesignSystemContext(
   return enforceBudget({
     docId,
     targetType: "design-system",
+    scan,
     components: componentPage,
     variables: variables.variables.map((variable) => ({
       id: variable.id,

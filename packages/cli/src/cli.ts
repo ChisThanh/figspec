@@ -14,7 +14,7 @@ Options:
   --port <n>         Bridge port (default: 47821)
   --data-dir <dir>   Local storage directory (default: ~/.figspec/data)
   --no-auto-bridge   Do not start an embedded bridge when one is unavailable
-  --token <token>    Optional Local Bridge authentication token
+  --token <token>    Local Bridge token (default: ~/.figspec/bridge-token, created on first run)
   -h, --help         Show this help
   -v, --version      Show version
 `;

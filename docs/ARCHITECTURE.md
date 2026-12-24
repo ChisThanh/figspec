@@ -26,6 +26,8 @@ In zero-token mode:
 - The public CLI surface contains only `figspec mcp`.
 - All extraction happens locally via the Figma Desktop Plugin API (`figma.loadAllPagesAsync()`, `figma.root`, `figma.variables`, `figma.getLocal*StylesAsync()`, `node.exportAsync()`).
 - `@figspec/mcp` talks exclusively to the Local Bridge Server (`BridgeClient`), never to the Figma REST API.
+- Every bridge request needs the token from `~/.figspec/bridge-token`. The plugin gets it at build time. Requests with a web page `Origin` or a non-local `Host` are rejected.
+- `BridgeSupervisor` keeps one bridge alive: each MCP session checks it every 3 seconds, and the first to notice it is gone starts a new one on the same port.
 
 ## Large Document Processing
 

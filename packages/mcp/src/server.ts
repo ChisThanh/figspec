@@ -4,12 +4,14 @@ import {
   type ToolCallback,
 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { BridgeClient } from "@figspec/bridge";
+import type { ExtractedNode } from "@figspec/core";
 import { z } from "zod";
 import {
   getComponentContext,
   getDesignContext,
   getDesignSystemContext,
   getPageContext,
+  getScanInfo,
 } from "./context.js";
 
 export const FIGSPEC_MCP_TOOL_NAMES = [
@@ -25,6 +27,7 @@ export const FIGSPEC_MCP_TOOL_NAMES = [
   "search_nodes",
   "find_nodes_by_type",
   "find_nodes_by_name",
+  "get_frame_text",
   // Design System Tools
   "get_all_components",
   "get_component_details",
@@ -83,6 +86,44 @@ const toolOutputSchema = {
     })
     .optional(),
 };
+
+const COMPACT_TEXT_LIMIT = 300;
+
+function summarizeNode(node: ExtractedNode) {
+  const text = node.text?.characters;
+  return {
+    id: node.id,
+    name: node.name,
+    type: node.type,
+    pageId: node.pageId,
+    ...(text
+      ? {
+          text: text.length > COMPACT_TEXT_LIMIT ? `${text.slice(0, COMPACT_TEXT_LIMIT)}…` : text,
+        }
+      : {}),
+    x: node.bbox.x,
+    y: node.bbox.y,
+    width: node.bbox.width,
+    height: node.bbox.height,
+    ...(node.visible ? {} : { visible: false }),
+  };
+}
+
+/** List results keep only identity, text, and position unless full properties are requested. */
+async function listNodes<K extends "nodes" | "frames", T extends Record<K, ExtractedNode[]>>(
+  client: BridgeClient,
+  docId: string | undefined,
+  detail: "compact" | "detailed" | undefined,
+  key: K,
+  request: Promise<T>,
+) {
+  const [result, scan] = await Promise.all([request, getScanInfo(client, docId ?? "latest")]);
+  return {
+    ...result,
+    ...(detail === "detailed" ? {} : { [key]: result[key].map(summarizeNode) }),
+    scan,
+  };
+}
 
 const TEXT_FALLBACK_BUDGET_BYTES = 64 * 1024;
 
@@ -147,6 +188,7 @@ function annotationsFor(name: string) {
     "search_nodes",
     "find_nodes_by_type",
     "find_nodes_by_name",
+    "get_frame_text",
     "get_all_components",
     "get_component_details",
     "get_component_instances",
@@ -227,6 +269,11 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
     .optional()
     .describe("Document ID (defaults to the active or most recently scanned document).");
 
+  const listDetailField = z
+    .enum(["compact", "detailed"])
+    .optional()
+    .describe("Default compact: ID, name, type, text, and position. Use detailed for all properties.");
+
   // ---- Document Tools ----
 
   registerTool(
@@ -298,14 +345,17 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
         pageId: z.string().optional().describe("Optional page ID filter."),
         limit: z.number().int().min(1).max(500).optional().describe("Page size (default 100)."),
         offset: z.number().int().min(0).optional().describe("Zero-based result offset."),
+        detail: listDetailField,
       },
     },
-    async ({ docId, pageId, limit, offset }) =>
+    async ({ docId, pageId, limit, offset, detail }) =>
       runTool(() =>
-        client.getAllFrames(docId ?? "latest", pageId, {
-          limit: limit ?? 100,
-          offset: offset ?? 0,
-        }),
+        listNodes(client, docId, detail, "frames",
+          client.getAllFrames(docId ?? "latest", pageId, {
+            limit: limit ?? 100,
+            offset: offset ?? 0,
+          }),
+        ),
       ),
   );
 
@@ -353,10 +403,15 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
         pageId: z.string().optional().describe("Optional page ID filter."),
         limit: z.number().int().min(1).max(500).optional(),
         offset: z.number().int().min(0).optional(),
+        detail: listDetailField,
       },
     },
-    async ({ docId, query, type, pageId, limit, offset }) =>
-      runTool(() => client.searchNodes(docId ?? "latest", query, { type, pageId, limit, offset })),
+    async ({ docId, query, type, pageId, limit, offset, detail }) =>
+      runTool(() =>
+        listNodes(client, docId, detail, "nodes",
+          client.searchNodes(docId ?? "latest", query, { type, pageId, limit, offset }),
+        ),
+      ),
   );
 
    registerTool(
@@ -370,10 +425,15 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
         pageId: z.string().optional(),
         limit: z.number().int().min(1).max(1000).optional(),
         offset: z.number().int().min(0).optional(),
+        detail: listDetailField,
       },
     },
-    async ({ docId, type, pageId, limit, offset }) =>
-      runTool(() => client.findNodesByType(docId ?? "latest", type, { pageId, limit, offset })),
+    async ({ docId, type, pageId, limit, offset, detail }) =>
+      runTool(() =>
+        listNodes(client, docId, detail, "nodes",
+          client.findNodesByType(docId ?? "latest", type, { pageId, limit, offset }),
+        ),
+      ),
   );
 
    registerTool(
@@ -388,10 +448,33 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
         pageId: z.string().optional(),
         limit: z.number().int().min(1).max(1000).optional(),
         offset: z.number().int().min(0).optional(),
+        detail: listDetailField,
       },
     },
-    async ({ docId, name, exact, pageId, limit, offset }) =>
-      runTool(() => client.findNodesByName(docId ?? "latest", name, { exact, pageId, limit, offset })),
+    async ({ docId, name, exact, pageId, limit, offset, detail }) =>
+      runTool(() =>
+        listNodes(client, docId, detail, "nodes",
+          client.findNodesByName(docId ?? "latest", name, { exact, pageId, limit, offset }),
+        ),
+      ),
+  );
+
+  registerTool(
+    server,
+    "get_frame_text",
+    {
+      description:
+        "Read all text inside a frame, component, section, or page as a short list in layer order, without layout or style data.",
+      inputSchema: {
+        docId: docIdField,
+        nodeId: z.string().describe("Frame, node, or page ID."),
+        includeHidden: z.boolean().optional().describe("Include hidden text (default false; see hiddenCount)."),
+        limit: z.number().int().min(1).max(1000).optional().describe("Texts per page (default 300)."),
+        offset: z.number().int().min(0).optional(),
+      },
+    },
+    async ({ docId, nodeId, includeHidden, limit, offset }) =>
+      runTool(() => client.getNodeTexts(docId ?? "latest", nodeId, { includeHidden, limit, offset })),
   );
 
   // ---- Design System Tools ----
@@ -551,18 +634,32 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
     "start_full_document_scan",
     {
       description:
-        "Start a full or incremental document scan in the connected Figma Desktop plugin.",
+        "Start a full or incremental document scan in the connected Figma Desktop plugin. Afterwards the main frames are cached as 1x PNGs in the background; get_scan_progress reports them under previews.",
       inputSchema: {
         docId: docIdField,
         mode: z.enum(["full", "incremental", "selection"]).optional().describe("Scan mode (default 'full')."),
         batchSize: z.number().int().min(10).max(2000).optional().describe("Nodes per incremental batch (default 100)."),
         pageIds: z.array(z.string()).optional().describe("Optional page IDs for incremental scan."),
         pageNames: z.array(z.string()).optional().describe("Optional page names for incremental scan."),
+        previewLimit: z
+          .number()
+          .int()
+          .min(0)
+          .max(2000)
+          .optional()
+          .describe("Main frames to cache as PNG after the scan (default 200, 0 disables)."),
       },
     },
-    async ({ docId, mode, batchSize, pageIds, pageNames }) =>
+    async ({ docId, mode, batchSize, pageIds, pageNames, previewLimit }) =>
       runTool(() =>
-        client.startScan({ docId, mode: mode ?? "full", batchSize, pageIds, pageNames }),
+        client.startScan({
+          docId,
+          mode: mode ?? "full",
+          batchSize,
+          pageIds,
+          pageNames,
+          previewLimit,
+        }),
       ),
   );
 
@@ -887,6 +984,7 @@ export function createFigspecMcpServer(options: FigspecMcpOptions = {}): {
               "Always call get_design_context first. Never infer spacing or font values from screenshots; " +
               "use the resolved variables and style references in the structured response. " +
               "Do not create a semantic token unless it exists in the design system. " +
+              "Check scan.scannedAt; if scan.notice is present, tell the user the design data may be outdated. " +
               "Report every field that is missing or unsupported instead of guessing. " +
               "Use real exported asset IDs and local paths; do not redraw icons. " +
               "When the response is truncated, continue with cursor-based pagination and respect depth limits.",

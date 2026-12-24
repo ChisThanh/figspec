@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 
 // Resolve workspace packages to source so unit & integration tests run without a prior build step.
 export default defineConfig({
+  // Keep tests away from the real token file in the home directory.
+  test: { env: { FIGSPEC_BRIDGE_TOKEN: "test-token" } },
   resolve: {
     alias: {
       "@figspec/core": fileURLToPath(new URL("./packages/core/src/index.ts", import.meta.url)),

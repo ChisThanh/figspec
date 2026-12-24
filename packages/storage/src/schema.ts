@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS pages (
   frame_count INTEGER NOT NULL DEFAULT 0,
   content_hash TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL,
+  scanned_at TEXT,
   PRIMARY KEY (doc_id, page_id)
 );
 
@@ -143,6 +144,7 @@ CREATE TABLE IF NOT EXISTS assets (
   height REAL,
   image_hash TEXT,
   created_at TEXT NOT NULL,
+  scale REAL,
   PRIMARY KEY (doc_id, asset_id)
 );
 
@@ -185,4 +187,17 @@ CREATE TABLE IF NOT EXISTS snapshots (
 
 export function initializeSchema(db: Database.Database): void {
   db.exec(STORAGE_SCHEMA_SQL);
+  addColumnIfMissing(db, "pages", "scanned_at", "TEXT");
+  addColumnIfMissing(db, "assets", "scale", "REAL");
+}
+
+function addColumnIfMissing(
+  db: Database.Database,
+  table: string,
+  column: string,
+  type: string,
+): void {
+  const columns = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+  if (columns.some((entry) => entry.name === column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
 }

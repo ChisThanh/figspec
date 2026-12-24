@@ -23,7 +23,7 @@ function parseStructuredContent(result: {
 }
 
 describe("MCP Server (Zero-Token Local Bridge Mode)", () => {
-  it("exposes all 31 tools and executes document, node, design system, asset, crawler, and analysis tools without FIGMA_TOKEN or REST API calls", async () => {
+  it("exposes all 36 tools and executes document, node, design system, asset, crawler, and analysis tools without FIGMA_TOKEN or REST API calls", async () => {
     const tmp = mkdtempSync(join(os.tmpdir(), "figspec-mcp-test-"));
     const originalFetch = globalThis.fetch;
     const fetchSpy = vi.fn((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -112,7 +112,7 @@ describe("MCP Server (Zero-Token Local Bridge Mode)", () => {
     });
     const crawler = new DocumentCrawler(api);
 
-    const ws = new WebSocket(bridge.wsUrl);
+    const ws = new WebSocket(`${bridge.wsUrl}?token=test-token`);
     await new Promise<void>((resolveWs) => {
       ws.on("open", () => {
         ws.send(JSON.stringify({ kind: "hello", docId: "mcp_doc_1", docName: "Product UI", pluginVersion: "0.2.0" }));
@@ -172,7 +172,7 @@ describe("MCP Server (Zero-Token Local Bridge Mode)", () => {
       for (const expected of FIGSPEC_MCP_TOOL_NAMES) {
         expect(names).toContain(expected);
       }
-      expect(names).toHaveLength(35);
+      expect(names).toHaveLength(36);
       expect(names).toEqual(
         expect.arrayContaining([
           "get_design_context",
@@ -394,6 +394,7 @@ describe("MCP Server (Zero-Token Local Bridge Mode)", () => {
   it("keeps text fallback compact for large structured tool responses", async () => {
     const large = "x".repeat(1_000_000);
     const fakeClient = {
+      getAllPages: async () => ({ docId: "doc", pages: [] }),
       getAllFrames: async () => ({
         docId: "doc",
         count: 1,
@@ -413,7 +414,7 @@ describe("MCP Server (Zero-Token Local Bridge Mode)", () => {
     try {
       const result = (await client.callTool({
         name: "get_all_frames",
-        arguments: { limit: 1, offset: 0 },
+        arguments: { limit: 1, offset: 0, detail: "detailed" },
       })) as {
         content: Array<{ type: string; text?: string }>;
         structuredContent?: { data?: { frames?: Array<{ props?: string }> } };
@@ -423,6 +424,73 @@ describe("MCP Server (Zero-Token Local Bridge Mode)", () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  it("returns short search results by default, frame text, and the scan age", async () => {
+    const tmp = mkdtempSync(join(os.tmpdir(), "figspec-compact-test-"));
+    const bridge = new FigspecBridgeServer({ port: 0, dataDir: tmp });
+    await bridge.start();
+    const old = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    bridge.storage.upsertDocument({
+      docId: "doc", name: "Doc", rootId: "0:0", schemaVersion: "2.0",
+      pageCount: 1, nodeCount: 2, crawledAt: old,
+    });
+    bridge.storage.upsertPage({
+      docId: "doc", id: "0:1", name: "Page", index: 0, nodeCount: 2, frameCount: 1, contentHash: "p",
+    });
+    const base = {
+      docId: "doc", pageId: "0:1", orderIndex: 0, visible: true,
+      bbox: { x: 5, y: 6, width: 70, height: 20 }, contentHash: "h",
+    };
+    bridge.storage.ingestBatch({
+      jobId: "none", docId: "doc", batchIndex: 0,
+      nodes: [
+        { ...base, id: "1:1", parentId: null, depth: 0, name: "Login", type: "FRAME", hasChildren: true, childCount: 1 },
+        {
+          ...base, id: "1:2", parentId: "1:1", depth: 1, name: "Login label", type: "TEXT",
+          hasChildren: false, childCount: 0, text: { characters: "Sign in" },
+          fills: [{ type: "SOLID", color: "#ffffff" }],
+        },
+      ],
+    });
+
+    const { server } = createFigspecMcpServer({
+      bridgeClient: new BridgeClient({ baseUrl: bridge.baseUrl }),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-agent", version: "1.0.0" }, { capabilities: {} });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const call = async (name: string, args: Record<string, unknown>) =>
+      ((await client.callTool({ name, arguments: args })) as { structuredContent: { data: any } })
+        .structuredContent.data;
+
+    try {
+      const found = await call("search_nodes", { query: "sign in" });
+      expect(found.nodes).toEqual([
+        {
+          id: "1:2", name: "Login label", type: "TEXT", pageId: "0:1", text: "Sign in",
+          x: 5, y: 6, width: 70, height: 20,
+        },
+      ]);
+      expect(found.scan).toMatchObject({ scannedAt: old, ageDays: 10 });
+      expect(found.scan.notice).toMatch(/10 days ago/);
+      const full = await call("search_nodes", { query: "sign in", detail: "detailed" });
+      expect(full.nodes[0].fills).toHaveLength(1);
+
+      const texts = await call("get_frame_text", { nodeId: "1:1" });
+      expect(texts).toMatchObject({
+        name: "Login", scannedAt: old, count: 1, nextOffset: null,
+        texts: [{ id: "1:2", text: "Sign in", x: 5, y: 6 }],
+      });
+
+      const context = await call("get_design_context", { targetId: "1:1" });
+      expect(context.scan).toMatchObject({ scannedAt: old, ageDays: 10 });
+    } finally {
+      await client.close();
+      await server.close();
+      await bridge.stop();
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

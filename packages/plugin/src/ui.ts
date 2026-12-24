@@ -7,6 +7,11 @@ import type {
   ExtractedDocument,
 } from "@figspec/core";
 
+/** Injected at build time from the per-user token file; see esbuild.mjs. */
+declare const __FIGSPEC_BRIDGE_TOKEN__: string;
+
+const MAX_RECONNECT_DELAY_MS = 10_000;
+
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 const connBadge = el<HTMLSpanElement>("connBadge");
@@ -35,6 +40,8 @@ let docInfo: {
 let sessionId: string | null = null;
 let ws: WebSocket | null = null;
 let heartbeatTimer: number | null = null;
+let reconnectTimer: number | null = null;
+let reconnectAttempts = 0;
 let lastCheckpoint: CrawlCheckpoint | null = null;
 let uploadChain: Promise<void> = Promise.resolve();
 const pendingBatchAcks = new Map<
@@ -49,7 +56,7 @@ function sleep(ms: number): Promise<void> {
 function bridgeOfflineError(cause: unknown): Error {
   const detail = cause instanceof Error ? cause.message : String(cause);
   return new Error(
-    `Cannot reach Local Bridge at ${httpBase()} (${detail}). Keep \`figspec connect\` running in a terminal, then click Reconnect.`,
+    `Cannot reach Local Bridge at ${httpBase()} (${detail}). Open an AI session that uses the figspec MCP server; the plugin reconnects by itself.`,
   );
 }
 
@@ -103,7 +110,10 @@ async function postBridge(path: string, body: unknown): Promise<unknown> {
   try {
     res = await fetch(`${httpBase()}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${__FIGSPEC_BRIDGE_TOKEN__}`,
+      },
       body: JSON.stringify(body),
     });
   } catch (err) {
@@ -119,7 +129,8 @@ async function postBridge(path: string, body: unknown): Promise<unknown> {
 async function postBridgeWithRetry(
   path: string,
   body: unknown,
-  attempts = 4,
+  // Long enough for another AI session to take over the bridge.
+  attempts = 6,
 ): Promise<unknown> {
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
@@ -138,29 +149,49 @@ function handleBridgeCommand(cmd: BridgeCommand): void {
   parent.postMessage({ pluginMessage: { type: "bridge_command", command: cmd } }, "*");
 }
 
+function stopHeartbeat(): void {
+  if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+}
+
+function scheduleReconnect(): void {
+  if (reconnectTimer !== null) return;
+  const delay = Math.min(MAX_RECONNECT_DELAY_MS, 1000 * 2 ** reconnectAttempts);
+  reconnectAttempts += 1;
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = null;
+    connectBridge();
+  }, delay);
+}
+
 function connectBridge(): void {
   if (!docInfo) return;
   if (ws) {
+    const old = ws;
+    ws = null;
     try {
-      ws.close();
+      old.close();
     } catch {
       // ignore
     }
-    ws = null;
   }
-  if (heartbeatTimer !== null) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
+  if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  stopHeartbeat();
 
-  appendLog(`Connecting to ${wsEndpoint()}…`);
+  if (reconnectAttempts === 0) appendLog(`Connecting to ${wsEndpoint()}…`);
   setConnectedState(false, "Connecting…");
 
   try {
-    const socket = new WebSocket(wsEndpoint());
+    // Browsers cannot set headers on a WebSocket handshake, so the token goes in the URL.
+    const socket = new WebSocket(
+      `${wsEndpoint()}?token=${encodeURIComponent(__FIGSPEC_BRIDGE_TOKEN__)}`,
+    );
     ws = socket;
+    let opened = false;
 
     socket.onopen = () => {
+      opened = true;
       socket.send(
         JSON.stringify({
           kind: "hello",
@@ -182,6 +213,7 @@ function connectBridge(): void {
       }
       if (msg.kind === "welcome") {
         sessionId = String(msg.sessionId);
+        reconnectAttempts = 0;
         setConnectedState(true, `Connected (${bridgePort()})`);
         appendLog(`Registered session ${sessionId}`);
       } else if (msg.kind === "command") {
@@ -197,20 +229,21 @@ function connectBridge(): void {
       }
     };
 
-    socket.onerror = () => {
-      appendLog("WebSocket error; falling back to HTTP registration.");
-      void startHttpFallback();
-    };
-
+    // A failed connection always fires close after error, so close alone drives recovery.
     socket.onclose = () => {
-      if (ws === socket) {
-        ws = null;
-        setConnectedState(false, "Disconnected");
-        for (const [key, pending] of pendingBatchAcks) {
-          clearTimeout(pending.timer);
-          pending.reject(new Error(`WebSocket closed before batch ack (${key})`));
-          pendingBatchAcks.delete(key);
-        }
+      if (ws !== socket) return;
+      ws = null;
+      setConnectedState(false, "Disconnected");
+      for (const [key, pending] of pendingBatchAcks) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error(`WebSocket closed before batch ack (${key})`));
+        pendingBatchAcks.delete(key);
+      }
+      if (opened) {
+        appendLog("Bridge connection lost; reconnecting…");
+        scheduleReconnect();
+      } else {
+        void startHttpFallback();
       }
     };
   } catch {
@@ -229,6 +262,7 @@ async function startHttpFallback(): Promise<void> {
       pluginVersion: docInfo.pluginVersion,
     })) as { sessionId: string; commands?: BridgeCommand[] };
     sessionId = res.sessionId;
+    reconnectAttempts = 0;
     setConnectedState(true, `HTTP (${bridgePort()})`);
     res.commands?.forEach(handleBridgeCommand);
 
@@ -244,12 +278,17 @@ async function startHttpFallback(): Promise<void> {
           hb.commands?.forEach(handleBridgeCommand);
         } catch {
           setConnectedState(false, "Bridge offline");
+          stopHeartbeat();
+          scheduleReconnect();
         }
       }, 2000);
     }
   } catch (err) {
     setConnectedState(false, "Bridge offline");
-    appendLog(`Bridge unreachable: ${err instanceof Error ? err.message : String(err)}`);
+    if (reconnectAttempts <= 1) {
+      appendLog(`Bridge unreachable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    scheduleReconnect();
   }
 }
 
@@ -297,7 +336,10 @@ function pauseScanForBridgeFailure(detail: string): void {
 
 // ---- UI Buttons ----
 
-btnConnect.onclick = () => connectBridge();
+btnConnect.onclick = () => {
+  reconnectAttempts = 0;
+  connectBridge();
+};
 
 btnScan.onclick = async () => {
   if (!docInfo) return;

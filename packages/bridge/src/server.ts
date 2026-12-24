@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   createServer,
@@ -26,10 +27,41 @@ import {
   type ExtractedDocument,
   type ScanMode,
 } from "@figspec/core";
-import { FigspecStorage } from "@figspec/storage";
+import { FigspecStorage, type NodeText } from "@figspec/storage";
+import { resolveBridgeToken } from "./token.js";
 
 export const DEFAULT_BRIDGE_PORT = 47821;
 export const DEFAULT_BRIDGE_HOST = "127.0.0.1";
+
+/** The plugin UI runs in a sandboxed iframe, so its origin is "null". The token is what identifies it. */
+const ALLOWED_ORIGINS = new Set(["null", "https://www.figma.com"]);
+const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const INTERRUPTED_BY_RESTART = "Interrupted by bridge restart.";
+const DEFAULT_PREVIEW_LIMIT = 200;
+
+export interface PreviewProgress {
+  status: "running" | "completed" | "stopped";
+  total: number;
+  exported: number;
+  failed: number;
+  /** Main frames left out because of the preview limit. */
+  skipped: number;
+}
+
+export interface NodeTextsResult {
+  docId: string;
+  nodeId: string;
+  name: string;
+  scannedAt: string | null;
+  count: number;
+  hiddenCount: number;
+  nextOffset: number | null;
+  texts: NodeText[];
+}
+
+function sha256(value: string): Buffer {
+  return createHash("sha256").update(value).digest();
+}
 
 export interface BridgeServerOptions {
   host?: string;
@@ -59,7 +91,7 @@ export class FigspecBridgeServer extends EventEmitter {
   private actualPort: number;
   readonly storage: FigspecStorage;
   private readonly ownsStorage: boolean;
-  private readonly authToken?: string;
+  private readonly authTokenHash: Buffer;
   private readonly commandTimeoutMs: number;
   private readonly maxBodyBytes: number;
 
@@ -70,6 +102,8 @@ export class FigspecBridgeServer extends EventEmitter {
   private sseSubscribers = new Set<ServerResponse>();
   private pendingRequests = new Map<string, PendingRequest>();
   private jobQueue: string[] = [];
+  private previewLimits = new Map<string, number>();
+  private previews = new Map<string, PreviewProgress>();
 
   constructor(options: BridgeServerOptions = {}) {
     super();
@@ -78,6 +112,7 @@ export class FigspecBridgeServer extends EventEmitter {
       throw new Error(`Bridge host must be localhost/loopback only; got '${host}'`);
     }
     this.host = host;
+    this.authTokenHash = sha256(resolveBridgeToken(options.authToken));
     this.requestedPort = options.port ?? Number(process.env.FIGSPEC_BRIDGE_PORT || DEFAULT_BRIDGE_PORT);
     this.actualPort = this.requestedPort;
     if (options.storage) {
@@ -87,7 +122,6 @@ export class FigspecBridgeServer extends EventEmitter {
       this.storage = new FigspecStorage({ dataDir: options.dataDir });
       this.ownsStorage = true;
     }
-    this.authToken = options.authToken ?? process.env.FIGSPEC_BRIDGE_TOKEN;
     this.commandTimeoutMs = options.commandTimeoutMs ?? 30_000;
     this.maxBodyBytes = options.maxBodyBytes ?? 64 * 1024 * 1024; // 64MB per batch/asset
   }
@@ -113,8 +147,18 @@ export class FigspecBridgeServer extends EventEmitter {
       void this.handleHttp(req, res);
     });
 
-    this.wss = new WebSocketServer({ server: this.httpServer, path: "/ws" });
-    this.wss.on("connection", (ws, req) => this.handleWsConnection(ws, req));
+    this.wss = new WebSocketServer({
+      server: this.httpServer,
+      path: "/ws",
+      verifyClient: ({ req }, done) => {
+        const denied = this.denyReason(req);
+        if (denied) done(false, denied.status, denied.error);
+        else done(true);
+      },
+    });
+    // ws re-emits listen errors here; start() already rejects with them.
+    this.wss.on("error", () => undefined);
+    this.wss.on("connection", (ws) => this.handleWsConnection(ws));
 
     await new Promise<void>((resolveStart, rejectStart) => {
       this.httpServer!.once("error", rejectStart);
@@ -135,7 +179,7 @@ export class FigspecBridgeServer extends EventEmitter {
       if (job.status !== "running") continue;
       this.storage.updateJob(job.jobId, {
         status: "paused",
-        error: "Interrupted by bridge restart.",
+        error: INTERRUPTED_BY_RESTART,
       });
     }
   }
@@ -176,14 +220,22 @@ export class FigspecBridgeServer extends EventEmitter {
     }
     this.sessions.clear();
 
-    if (this.wss) {
-      await new Promise<void>((r) => this.wss!.close(() => r()));
+    if (this.wss && this.httpServer) {
+      const wss = this.wss;
+      const http = this.httpServer;
       this.wss = null;
-    }
-
-    if (this.httpServer) {
-      await new Promise<void>((r) => this.httpServer!.close(() => r()));
       this.httpServer = null;
+      const clients = [...wss.clients];
+      // Release the port first so another session can take over right away.
+      const httpClosed = new Promise<void>((r) => http.close(() => r()));
+      clients.forEach((ws) => ws.close(1001, "Bridge stopped"));
+      // Let in-flight error responses flush before dropping keep-alive connections.
+      const drop = setTimeout(() => http.closeAllConnections(), 100);
+      const kill = setTimeout(() => clients.forEach((ws) => ws.terminate()), 500);
+      await new Promise<void>((r) => wss.close(() => r()));
+      await httpClosed;
+      clearTimeout(drop);
+      clearTimeout(kill);
     }
 
     if (this.ownsStorage) {
@@ -200,13 +252,45 @@ export class FigspecBridgeServer extends EventEmitter {
     return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
   }
 
-  private checkAuth(req: IncomingMessage): boolean {
-    if (!this.authToken) return true;
-    const auth = req.headers.authorization;
-    const headerTok = req.headers["x-figspec-token"];
-    if (auth === `Bearer ${this.authToken}`) return true;
-    if (headerTok === this.authToken) return true;
-    return false;
+  private isTokenValid(req: IncomingMessage): boolean {
+    const header = req.headers["x-figspec-token"];
+    const candidate =
+      req.headers.authorization?.match(/^Bearer (.+)$/)?.[1] ??
+      (typeof header === "string" ? header : undefined) ??
+      // Browsers cannot set headers on a WebSocket handshake.
+      (req.headers.upgrade
+        ? new URL(req.url ?? "/", "http://localhost").searchParams.get("token")
+        : undefined);
+    return Boolean(candidate) && timingSafeEqual(sha256(candidate!), this.authTokenHash);
+  }
+
+  /** Browser-facing checks that also apply to CORS preflight, which carries no token. */
+  private denyOrigin(req: IncomingMessage): { status: number; error: string } | null {
+    if (!this.isLoopback(req.socket.remoteAddress)) {
+      return { status: 403, error: "Loopback access only" };
+    }
+    // A foreign Host header means DNS rebinding.
+    const hostname = (req.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
+    if (!ALLOWED_HOSTNAMES.has(hostname)) {
+      return { status: 403, error: "Host not allowed" };
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined && !ALLOWED_ORIGINS.has(origin)) {
+      return { status: 403, error: "Origin not allowed" };
+    }
+    return null;
+  }
+
+  private denyReason(req: IncomingMessage): { status: number; error: string } | null {
+    const denied = this.denyOrigin(req);
+    if (denied) return denied;
+    if (this.isTokenValid(req)) return null;
+    return {
+      status: 401,
+      error:
+        "Unauthorized: missing or wrong bridge token. Restart figspec in every AI client; " +
+        "for the Figma plugin, run `npm run build:plugin` and reopen the plugin.",
+    };
   }
 
   private broadcast(event: string, data: unknown): void {
@@ -231,12 +315,7 @@ export class FigspecBridgeServer extends EventEmitter {
 
   // ---- WebSocket Handling ----
 
-  private handleWsConnection(ws: WebSocket, req: IncomingMessage): void {
-    if (!this.isLoopback(req.socket.remoteAddress)) {
-      ws.close(1008, "Loopback connections only");
-      return;
-    }
-
+  private handleWsConnection(ws: WebSocket): void {
     let boundSessionId: string | null = null;
     let isSubscriber = false;
 
@@ -502,7 +581,11 @@ export class FigspecBridgeServer extends EventEmitter {
     }
 
     this.storage.ingestBatch(payload);
-    const updatedJob = this.storage.getJob(payload.jobId);
+    let updatedJob = this.storage.getJob(payload.jobId);
+    if (updatedJob?.status === "paused" && updatedJob.error === INTERRUPTED_BY_RESTART) {
+      // The plugin kept scanning while another session took over the bridge.
+      updatedJob = this.storage.updateJob(payload.jobId, { status: "running", error: null });
+    }
     this.broadcast("progress", {
       jobId: payload.jobId,
       docId: payload.docId,
@@ -534,7 +617,53 @@ export class FigspecBridgeServer extends EventEmitter {
       currentPageName: null,
     });
     this.jobQueue = this.jobQueue.filter((id) => id !== jobId);
-    if (job) this.broadcast("job_updated", job);
+    if (job) {
+      this.broadcast("job_updated", job);
+      void this.exportPreviews(job);
+    }
+  }
+
+  /** Cache a PNG of each main frame after a scan, so images work later without Figma open. */
+  private async exportPreviews(job: CrawlJob): Promise<void> {
+    const limit = this.previewLimits.get(job.jobId) ?? DEFAULT_PREVIEW_LIMIT;
+    this.previewLimits.delete(job.jobId);
+    if (limit <= 0 || job.mode === "selection") return;
+
+    const { frames, total } = this.storage.getMainFrames(job.docId, {
+      pageIds: job.checkpoint?.pageOrder,
+      limit,
+    });
+    const progress: PreviewProgress = {
+      status: "running",
+      total: frames.length,
+      exported: 0,
+      failed: 0,
+      skipped: total - frames.length,
+    };
+    this.previews.set(job.jobId, progress);
+
+    for (const frame of frames) {
+      if (!this.httpServer || !this.findSessionForDoc(job.docId)) {
+        progress.status = "stopped";
+        return;
+      }
+      try {
+        // Refresh in place without downgrading an image already exported at a higher scale.
+        const cached = this.storage.findAssetByNode(job.docId, frame.id, "PNG");
+        await this.exportAssetOnDemand({
+          docId: job.docId,
+          nodeId: frame.id,
+          format: "PNG",
+          scale: cached ? Math.max(1, cached.scale ?? 2) : 1,
+          force: true,
+        });
+        progress.exported += 1;
+      } catch {
+        progress.failed += 1;
+      }
+    }
+    progress.status = "completed";
+    this.broadcast("previews_completed", { jobId: job.jobId, docId: job.docId, ...progress });
   }
 
   // ---- Public Operations (used both by HTTP endpoints and in-process callers) ----
@@ -555,6 +684,8 @@ export class FigspecBridgeServer extends EventEmitter {
     batchSize?: number;
     pageIds?: string[];
     pageNames?: string[];
+    /** Main frames to cache as PNG once the scan completes; 0 disables. */
+    previewLimit?: number;
     waitForPluginAck?: boolean;
   }): Promise<{ job: CrawlJob; ack?: BridgeCommandResponse }> {
     const session = this.findSessionForDoc(input.docId);
@@ -593,6 +724,7 @@ export class FigspecBridgeServer extends EventEmitter {
       pageNames: input.pageNames,
     });
     this.jobQueue.push(job.jobId);
+    if (input.previewLimit !== undefined) this.previewLimits.set(job.jobId, input.previewLimit);
     this.broadcast("job_updated", job);
 
     let ack: BridgeCommandResponse | undefined;
@@ -711,6 +843,12 @@ export class FigspecBridgeServer extends EventEmitter {
     return updated;
   }
 
+  /** Previews are cached at 1x; re-render when a larger PNG is wanted and Figma is available. */
+  private needsLargerRender(docId: string, cached: ExtractedAsset, scale = 2): boolean {
+    if (cached.format !== "PNG" || cached.scale === undefined) return false;
+    return cached.scale < scale && this.findSessionForDoc(docId) !== null;
+  }
+
   async exportAssetOnDemand(input: {
     docId?: string;
     nodeId: string;
@@ -721,7 +859,7 @@ export class FigspecBridgeServer extends EventEmitter {
     const docId = this.resolveDocId(input.docId);
     if (!input.force) {
       const cached = this.storage.findAssetByNode(docId, input.nodeId, input.format);
-      if (cached) return cached;
+      if (cached && !this.needsLargerRender(docId, cached, input.scale)) return cached;
     }
 
     const session = this.findSessionForDoc(docId);
@@ -769,18 +907,21 @@ export class FigspecBridgeServer extends EventEmitter {
       bytes,
       width: data.width ?? node?.bbox.width,
       height: data.height ?? node?.bbox.height,
+      ...(input.format === "PNG" ? { scale: input.scale ?? 2 } : {}),
     });
   }
 
   // ---- HTTP Router ----
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.isLoopback(req.socket.remoteAddress)) {
-      this.sendJson(res, 403, { error: "Loopback access only" });
+    const deniedOrigin = this.denyOrigin(req);
+    if (deniedOrigin) {
+      this.sendJson(res, deniedOrigin.status, { error: deniedOrigin.error });
       return;
     }
 
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Vary", "Origin");
+    if (req.headers.origin) res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Figspec-Token, X-Figspec-Session");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
 
@@ -793,12 +934,18 @@ export class FigspecBridgeServer extends EventEmitter {
     const url = new URL(req.url ?? "/", this.baseUrl);
     const path = url.pathname;
 
-    if (path !== "/health" && !this.checkAuth(req)) {
-      this.sendJson(res, 401, { error: "Unauthorized" });
+    const denied = this.denyReason(req);
+    if (denied) {
+      this.sendJson(res, denied.status, { error: denied.error });
       return;
     }
 
     try {
+      if (req.method === "GET" && path === "/ping") {
+        this.sendJson(res, 200, { ok: true });
+        return;
+      }
+
       // Health & SSE
       if (req.method === "GET" && path === "/health") {
         this.sendJson(res, 200, {
@@ -962,6 +1109,7 @@ export class FigspecBridgeServer extends EventEmitter {
           batchSize?: number;
           pageIds?: string[];
           pageNames?: string[];
+          previewLimit?: number;
           waitForPluginAck?: boolean;
         }>(req);
         const result = await this.startScan(body);
@@ -990,7 +1138,7 @@ export class FigspecBridgeServer extends EventEmitter {
         if (req.method === "GET" && !action) {
           const job = this.storage.getJob(jobId);
           if (!job) return this.sendJson(res, 404, { error: `Job '${jobId}' not found` });
-          this.sendJson(res, 200, { job });
+          this.sendJson(res, 200, { job, previews: this.previews.get(jobId) });
           return;
         }
         if (req.method === "POST" && action === "pause") {
@@ -1032,7 +1180,11 @@ export class FigspecBridgeServer extends EventEmitter {
         }
 
         if (req.method === "GET" && subPath === "/pages") {
-          this.sendJson(res, 200, { docId, pages: this.storage.getPages(docId) });
+          this.sendJson(res, 200, {
+            docId,
+            crawledAt: this.storage.getDocument(docId)?.crawledAt ?? null,
+            pages: this.storage.getPages(docId),
+          });
           return;
         }
 
@@ -1096,6 +1248,32 @@ export class FigspecBridgeServer extends EventEmitter {
           const offset = Number(url.searchParams.get("offset") ?? 0);
           const children = this.storage.getNodeChildren(docId, nodeId, { limit, offset });
           this.sendJson(res, 200, { docId, parentId: nodeId, count: children.length, children });
+          return;
+        }
+
+        const nodeTextsMatch = subPath.match(/^\/nodes\/([^/]+)\/texts$/);
+        if (req.method === "GET" && nodeTextsMatch) {
+          const nodeId = decodeURIComponent(nodeTextsMatch[1]!);
+          const node = this.storage.getNode(docId, nodeId);
+          const page = this.storage.getPage(docId, node?.pageId ?? nodeId);
+          if (!node && !page) return this.sendJson(res, 404, { error: `Node '${nodeId}' not found` });
+          const limit = Math.max(1, Math.min(1000, Number(url.searchParams.get("limit") ?? 300)));
+          const offset = Math.max(0, Number(url.searchParams.get("offset") ?? 0));
+          const all = this.storage.getTexts(docId, nodeId);
+          const shown =
+            url.searchParams.get("includeHidden") === "true" ? all : all.filter((t) => !t.hidden);
+          const texts = shown.slice(offset, offset + limit);
+          const result: NodeTextsResult = {
+            docId,
+            nodeId,
+            name: node?.name ?? page!.name,
+            scannedAt: page?.scannedAt ?? this.storage.getDocument(docId)?.crawledAt ?? null,
+            count: shown.length,
+            hiddenCount: all.filter((t) => t.hidden).length,
+            nextOffset: offset + texts.length < shown.length ? offset + texts.length : null,
+            texts,
+          };
+          this.sendJson(res, 200, result);
           return;
         }
 

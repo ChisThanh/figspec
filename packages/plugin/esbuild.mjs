@@ -2,6 +2,7 @@ import * as esbuild from "esbuild";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import { resolveBridgeToken } from "../bridge/dist/token.js";
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const p = (rel) => resolve(dir, rel);
@@ -24,6 +25,8 @@ const ui = await esbuild.build({
   ...common,
   entryPoints: [p("src/ui.ts")],
   format: "iife",
+  // dist/ is git-ignored; the token never leaves this machine.
+  define: { __FIGSPEC_BRIDGE_TOKEN__: JSON.stringify(resolveBridgeToken()) },
   write: false,
 });
 const js = ui.outputFiles[0].text;

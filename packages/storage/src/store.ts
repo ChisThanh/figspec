@@ -38,6 +38,23 @@ export interface SnapshotResult {
   createdAt: string;
 }
 
+export interface NodeText {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  /** Set when the text or one of its ancestors is hidden. */
+  hidden?: true;
+}
+
+export interface MainFrame {
+  id: string;
+  pageId: string;
+}
+
+/** Smaller top-level frames are usually icons or notes rather than screens. */
+const MAIN_FRAME_MIN_SIZE = 200;
+
 export function resolveDefaultDataDir(): string {
   return process.env.FIGSPEC_DATA_DIR || join(os.homedir(), ".figspec", "data");
 }
@@ -195,13 +212,13 @@ export class FigspecStorage {
 
   // ---- Pages ----
 
-  upsertPage(page: ExtractedPage): void {
+  upsertPage(page: ExtractedPage, scannedAt: string | null = null): void {
     this.db
       .prepare(`
         INSERT INTO pages (
-          doc_id, page_id, name, idx, background_color, node_count, frame_count, content_hash, updated_at
+          doc_id, page_id, name, idx, background_color, node_count, frame_count, content_hash, updated_at, scanned_at
         ) VALUES (
-          @docId, @id, @name, @index, @backgroundColor, @nodeCount, @frameCount, @contentHash, @updatedAt
+          @docId, @id, @name, @index, @backgroundColor, @nodeCount, @frameCount, @contentHash, @updatedAt, @scannedAt
         )
         ON CONFLICT(doc_id, page_id) DO UPDATE SET
           name = excluded.name,
@@ -216,7 +233,8 @@ export class FigspecStorage {
             ELSE pages.frame_count
           END,
           content_hash = excluded.content_hash,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          scanned_at = COALESCE(excluded.scanned_at, pages.scanned_at)
       `)
       .run({
         docId: page.docId,
@@ -228,6 +246,7 @@ export class FigspecStorage {
         frameCount: page.frameCount,
         contentHash: page.contentHash,
         updatedAt: new Date().toISOString(),
+        scannedAt,
       });
   }
 
@@ -270,6 +289,7 @@ export class FigspecStorage {
       nodeCount: Number(r.node_count),
       frameCount: Number(r.frame_count),
       contentHash: String(r.content_hash),
+      ...(r.scanned_at ? { scannedAt: String(r.scanned_at) } : {}),
     };
   }
 
@@ -337,7 +357,9 @@ export class FigspecStorage {
 
     const tx = this.db.transaction(() => {
       if (batch.page) {
-        this.upsertPage(batch.page);
+        // A selection scan refreshes only part of the page, so the page keeps its older scan date.
+        const partial = batch.checkpoint?.mode === "selection";
+        this.upsertPage(batch.page, partial ? null : new Date().toISOString());
       }
 
       for (const node of batch.nodes) {
@@ -553,6 +575,70 @@ export class FigspecStorage {
     return rows.map((r) => JSON.parse(r.props_json) as ExtractedNode);
   }
 
+  /** Screens on the canvas: large frames at page level or directly inside sections. */
+  getMainFrames(
+    docId: string,
+    opts: { pageIds?: string[]; limit: number },
+  ): { frames: MainFrame[]; total: number } {
+    const rows = this.db
+      .prepare(
+        `SELECT n.node_id AS id, n.page_id AS pageId
+         FROM nodes n
+         LEFT JOIN nodes parent ON parent.doc_id = n.doc_id AND parent.node_id = n.parent_id
+         WHERE n.doc_id = @docId AND n.type = 'FRAME' AND n.visible = 1
+           AND n.width >= @min AND n.height >= @min
+           AND (n.parent_id IS NULL OR parent.type = 'SECTION')
+         ORDER BY n.depth ASC, n.order_index ASC`,
+      )
+      .all({ docId, min: MAIN_FRAME_MIN_SIZE }) as MainFrame[];
+
+    const byPage = new Map<string, MainFrame[]>();
+    for (const row of rows) {
+      if (opts.pageIds && !opts.pageIds.includes(row.pageId)) continue;
+      const queue = byPage.get(row.pageId);
+      if (queue) queue.push(row);
+      else byPage.set(row.pageId, [row]);
+    }
+    // Take frames page by page in turn, so one large page cannot use up the whole limit.
+    const queues = [...byPage.values()];
+    const total = queues.reduce((sum, queue) => sum + queue.length, 0);
+    const frames: MainFrame[] = [];
+    for (let i = 0; frames.length < Math.min(total, opts.limit); i++) {
+      for (const queue of queues) {
+        if (queue[i] && frames.length < opts.limit) frames.push(queue[i]!);
+      }
+    }
+    return { frames, total };
+  }
+
+  /** All text below a node (or page), in layer order. */
+  getTexts(docId: string, rootId: string): NodeText[] {
+    const rows = this.db
+      .prepare(
+        // Ordering the queue by level DESC makes SQLite walk the tree depth-first.
+        // Without the forced index it rescans the whole document at every step.
+        `WITH RECURSIVE tree(node_id, level, order_index, type, text_content, x, y, visible) AS (
+           SELECT node_id, 0, order_index, type, text_content, x, y, visible
+           FROM nodes
+           WHERE doc_id = @docId AND node_id = @rootId
+           UNION ALL
+           SELECT node_id, 0, order_index, type, text_content, x, y, visible
+           FROM nodes INDEXED BY idx_nodes_doc_parent
+           WHERE doc_id = @docId AND parent_id IS NULL AND page_id = @rootId
+           UNION ALL
+           SELECT n.node_id, tree.level + 1, n.order_index, n.type, n.text_content, n.x, n.y,
+                  tree.visible AND n.visible
+           FROM tree CROSS JOIN nodes n INDEXED BY idx_nodes_doc_parent
+             ON n.doc_id = @docId AND n.parent_id = tree.node_id
+           ORDER BY 2 DESC, 3 ASC
+         )
+         SELECT node_id AS id, text_content AS text, x, y, visible
+         FROM tree WHERE type = 'TEXT' AND text_content <> ''`,
+      )
+      .all({ docId, rootId }) as Array<Omit<NodeText, "hidden"> & { visible: number }>;
+    return rows.map(({ visible, ...text }) => ({ ...text, ...(visible ? {} : { hidden: true }) }));
+  }
+
   searchNodes(
     docId: string,
     query: string,
@@ -754,6 +840,7 @@ export class FigspecStorage {
       width?: number;
       height?: number;
       imageHash?: string;
+      scale?: number;
     },
   ): Promise<ExtractedAsset> {
     const buf =
@@ -786,6 +873,7 @@ export class FigspecStorage {
       ...(input.width !== undefined ? { width: input.width } : {}),
       ...(input.height !== undefined ? { height: input.height } : {}),
       ...(input.imageHash ? { imageHash: input.imageHash } : {}),
+      ...(input.scale !== undefined ? { scale: input.scale } : {}),
       createdAt,
     };
 
@@ -793,10 +881,10 @@ export class FigspecStorage {
       .prepare(`
         INSERT INTO assets (
           doc_id, asset_id, page_id, node_id, kind, format,
-          file_path, sha256, bytes_size, width, height, image_hash, created_at
+          file_path, sha256, bytes_size, width, height, image_hash, created_at, scale
         ) VALUES (
           @docId, @assetId, @pageId, @nodeId, @kind, @format,
-          @filePath, @sha256, @bytesSize, @width, @height, @imageHash, @createdAt
+          @filePath, @sha256, @bytesSize, @width, @height, @imageHash, @createdAt, @scale
         )
         ON CONFLICT(doc_id, asset_id) DO UPDATE SET
           page_id = COALESCE(excluded.page_id, assets.page_id),
@@ -807,7 +895,8 @@ export class FigspecStorage {
           width = COALESCE(excluded.width, assets.width),
           height = COALESCE(excluded.height, assets.height),
           image_hash = COALESCE(excluded.image_hash, assets.image_hash),
-          created_at = excluded.created_at
+          created_at = excluded.created_at,
+          scale = excluded.scale
       `)
       .run({
         docId: record.docId,
@@ -823,6 +912,7 @@ export class FigspecStorage {
         height: record.height ?? null,
         imageHash: record.imageHash ?? null,
         createdAt: record.createdAt,
+        scale: record.scale ?? null,
       });
 
     return record;
@@ -870,6 +960,7 @@ export class FigspecStorage {
       ...(r.width !== null && r.width !== undefined ? { width: Number(r.width) } : {}),
       ...(r.height !== null && r.height !== undefined ? { height: Number(r.height) } : {}),
       ...(r.image_hash ? { imageHash: String(r.image_hash) } : {}),
+      ...(r.scale !== null && r.scale !== undefined ? { scale: Number(r.scale) } : {}),
       createdAt: String(r.created_at),
     };
   }

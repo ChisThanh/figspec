@@ -20,7 +20,7 @@ function connectMockPluginWs(
   onCommand: (cmd: BridgeCommand, send: (msg: unknown) => void) => void,
 ): Promise<{ ws: WebSocket; send: (msg: unknown) => void }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(`${wsUrl}?token=test-token`);
     const send = (msg: unknown) => ws.send(JSON.stringify(msg));
     ws.on("open", () => {
       send({ kind: "hello", docId, docName, pluginVersion: "0.2.0" });
@@ -486,6 +486,79 @@ describe("FigspecBridgeServer + BridgeClient", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
 
-    await expect(client.health()).rejects.toThrow(/Cannot connect to Local Bridge.*figspec connect/);
+    await expect(client.health()).rejects.toThrow(/Cannot connect to Local Bridge.*restart figspec/);
+  });
+
+  it("caches main frames after a scan and serves them once Figma is closed", async () => {
+    const tmp = mkdtempSync(join(os.tmpdir(), "figspec-preview-test-"));
+    const bridge = new FigspecBridgeServer({ port: 0, dataDir: tmp, commandTimeoutMs: 1000 });
+    await bridge.start();
+    const client = new BridgeClient({ baseUrl: bridge.baseUrl });
+    const frame = (id: string) => ({ id, name: id, type: "FRAME", width: 300, height: 300 });
+    const { api } = createMockFigmaApi({
+      fileKey: "preview_doc",
+      docName: "Preview",
+      pages: [{ id: "0:1", name: "Main", children: [frame("1:1"), frame("1:2"), frame("1:3")] }],
+    });
+    const scales: Array<[string, number]> = [];
+    const { ws } = await connectMockPluginWs(bridge.wsUrl, "preview_doc", "Preview", (cmd, send) => {
+      const reply = (data: unknown) =>
+        send({
+          kind: "command_response",
+          response: {
+            requestId: cmd.requestId,
+            responseId: "r",
+            ok: true,
+            data,
+            respondedAt: new Date().toISOString(),
+          },
+        });
+      if (cmd.type === "start_scan") {
+        const { jobId } = cmd.payload as { jobId: string };
+        reply({});
+        void new DocumentCrawler(api).run(
+          { jobId, mode: "full" },
+          {
+            onBatch: (payload) => send({ kind: "batch", payload }),
+            onComplete: (doc) => send({ kind: "job_complete", jobId, docId: doc.docId, doc }),
+          },
+        );
+      } else if (cmd.type === "export_asset") {
+        const { nodeId, scale } = cmd.payload as { nodeId: string; scale: number };
+        scales.push([nodeId, scale]);
+        // Report a capped size: the cache must not re-render forever because of it.
+        reply({ bytesBase64: Buffer.from("png").toString("base64"), width: 300, height: 300 });
+      }
+    });
+
+    const scan = async (previewLimit: number) => {
+      const done = new Promise((resolve) => bridge.once("previews_completed", resolve));
+      const { job } = await client.startScan({ docId: "preview_doc", previewLimit });
+      await done;
+      return (await client.getScanProgress(job.jobId)).previews;
+    };
+
+    try {
+      expect(await scan(2)).toEqual({
+        status: "completed", total: 2, exported: 2, failed: 0, skipped: 1,
+      });
+      expect(scales).toEqual([["1:1", 1], ["1:2", 1]]);
+
+      // An explicit 2x export upgrades the preview once, and the next scan keeps that scale.
+      await client.exportNodeAsset("preview_doc", { nodeId: "1:1", format: "PNG" });
+      await client.exportNodeAsset("preview_doc", { nodeId: "1:1", format: "PNG" });
+      expect(scales.slice(2)).toEqual([["1:1", 2]]);
+      await scan(2);
+      expect(scales.slice(3)).toEqual([["1:1", 2], ["1:2", 1]]);
+
+      const disconnected = new Promise((resolve) => bridge.once("session_disconnected", resolve));
+      ws.close();
+      await disconnected;
+      const { asset } = await client.exportNodeAsset("preview_doc", { nodeId: "1:2", format: "PNG" });
+      expect(asset.scale).toBe(1);
+    } finally {
+      await bridge.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
